@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -86,6 +87,7 @@ type talosMachineResourceModel struct {
 	Endpoint                     types.String          `tfsdk:"endpoint"`
 	ClientConfiguration          basetypes.ObjectValue `tfsdk:"client_configuration"`
 	ClientConfigurationWO        basetypes.ObjectValue `tfsdk:"client_configuration_wo"`
+	ConfigDiffRedactPaths        types.List            `tfsdk:"config_diff_redact_paths"`
 	Kubeconfig                   types.String          `tfsdk:"kubeconfig"`
 	MachineConfiguration         types.String          `tfsdk:"machine_configuration"`
 	Image                        types.String          `tfsdk:"image"`
@@ -96,6 +98,7 @@ type talosMachineResourceModel struct {
 	DrainTimeout                 types.String          `tfsdk:"drain_timeout"`
 	DrainOnUpgrade               types.Bool            `tfsdk:"drain_on_upgrade"`
 	IgnoreKubernetesUpgradeDrift types.Bool            `tfsdk:"ignore_kubernetes_upgrade_drift"`
+	ShowConfigDiff               types.Bool            `tfsdk:"show_config_diff"`
 }
 
 // NewTalosMachineResource implements the resource.Resource interface.
@@ -242,6 +245,32 @@ func (r *talosMachineResource) Schema(ctx context.Context, _ resource.SchemaRequ
 					"causes at most a one-time apply to refresh the config hash. Cannot be guaranteed " +
 					"to work with all future Talos versions: if upgrade-k8s manages additional image " +
 					"fields in a future release, this attribute must be updated to match.",
+			},
+			"show_config_diff": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Experimental: when true, `terraform plan` shows a warning with the diff between the " +
+					"machine configuration currently active on the node and the planned one. The secrets Talos " +
+					"knows of (tokens, CA keys, passwords, ...) are redacted, nothing else is: use " +
+					"`config_diff_redact_paths` to redact more. The secrets Talos adds in the future are redacted " +
+					"once the provider is built with that Talos version. Needs the node to be reachable and the " +
+					"client configuration to be known at plan time, otherwise no diff is shown. Terraform plans again " +
+					"when applying, so the warning is shown a second time, and long lines of the diff are wrapped by " +
+					"Terraform.",
+			},
+			"config_diff_redact_paths": schema.ListAttribute{
+				Optional:    true,
+				ElementType: types.StringType,
+				Description: "Experimental: additional values to redact in the diff shown by `show_config_diff`, as " +
+					"dot separated paths in the machine configuration, for example `machine.env`, " +
+					"`cluster.inlineManifests.*.contents` or `machine.files.*.content`. `*` matches every item of a " +
+					"list and every value of a map, a number matches the item of a list at this index. All values below " +
+					"the path are redacted, the keys are kept. " +
+					"Paths of the additional documents of a multi-document configuration start with their kind, " +
+					"for example `EnvironmentConfig.variables`. A key which contains a dot can't be addressed " +
+					"on its own: redact its parent. A path which matches nothing is reported in the plan warning. " +
+					"The diff is not shown while this attribute is unknown.",
 			},
 			"kubeconfig": schema.StringAttribute{
 				Optional:  true,
@@ -406,6 +435,10 @@ func (r *talosMachineResource) ModifyPlan(ctx context.Context, req resource.Modi
 		plan.MachineConfigurationWO = cfgFromConfig.MachineConfigurationWO
 	}
 
+	if !cfgFromConfig.ClientConfigurationWO.IsNull() {
+		plan.ClientConfigurationWO = cfgFromConfig.ClientConfigurationWO
+	}
+
 	cfgBytes := resolveMachineConfigBytesFromModel(&plan)
 	if len(cfgBytes) == 0 {
 		// Input is unknown or absent — mark hash unknown so Terraform expects a change.
@@ -431,9 +464,60 @@ func (r *talosMachineResource) ModifyPlan(ctx context.Context, req resource.Modi
 
 	if state.MachineConfigurationHash.ValueString() != desiredHash {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("machine_configuration_hash"), types.StringUnknown())...)
+
+		if !req.State.Raw.IsNull() && plan.ShowConfigDiff.ValueBool() {
+			addConfigDiffWarning(ctx, &resp.Diagnostics, &plan, cfgBytes, talosMachineLiveConfigBytes)
+		}
 	} else {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("machine_configuration_hash"), state.MachineConfigurationHash)...)
 	}
+}
+
+// addConfigDiffWarning adds a plan warning with the diff between the active machine configuration of the
+// node and the planned one, with secrets redacted. It is best effort: when the node can't be reached, or
+// the diff can't be rendered, a warning without any content of the configurations is added.
+func addConfigDiffWarning(
+	ctx context.Context,
+	diags *diag.Diagnostics,
+	plan *talosMachineResourceModel,
+	cfgBytes []byte,
+	fetchLiveConfig func(ctx context.Context, endpoint, node string, talosConfig *clientconfig.Config) ([]byte, error),
+) {
+	if plan.Node.IsUnknown() || plan.Node.IsNull() || plan.Endpoint.IsUnknown() {
+		return
+	}
+
+	// without the paths to redact, the diff could show what the user wants redacted
+	if plan.ConfigDiffRedactPaths.IsUnknown() {
+		return
+	}
+
+	var extraPaths []string
+	if !plan.ConfigDiffRedactPaths.IsNull() {
+		if d := plan.ConfigDiffRedactPaths.ElementsAs(ctx, &extraPaths, false); d.HasError() {
+			return // an element is unknown
+		}
+	}
+
+	talosConfig, _, err := resolveTalosMachineClientConfig(ctx, plan)
+	if err != nil {
+		return // client configuration not known yet, e.g. from an ephemeral resource
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, configDiffFetchTimeout)
+	defer cancel()
+
+	live, err := fetchLiveConfig(fetchCtx, talosMachineEffectiveEndpoint(plan), plan.Node.ValueString(), talosConfig)
+	if err != nil {
+		diags.AddWarning(
+			"Cannot show the machine configuration diff",
+			fmt.Sprintf("Node %s: the active machine configuration could not be read: %v", plan.Node.ValueString(), err),
+		)
+
+		return
+	}
+
+	diags.AddWarning(configDiffWarningSummary, configDiffWarningDetail(plan.Node.ValueString(), live, cfgBytes, extraPaths))
 }
 
 func (r *talosMachineResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -900,6 +984,8 @@ func (r *talosMachineResource) ImportState(ctx context.Context, req resource.Imp
 		Endpoint:              basetypes.NewStringValue(node),
 		ClientConfiguration:   clientConfig,
 		ClientConfigurationWO: clientConfig, // write-only: always null in state; typed null required by ObjectType
+
+		ConfigDiffRedactPaths: basetypes.NewListNull(types.StringType),
 		Timeouts: timeouts.Value{
 			Object: timeout,
 		},
@@ -1987,15 +2073,13 @@ func talosMachineReconcileRunningImage(desiredImage, reportedTag string) string 
 	return replaceImageTag(desiredImage, reportedTag)
 }
 
-// talosMachineLiveConfigHash reads the active machine config from COSI and returns
-// the same normalized hash ModifyPlan / Update use for drift detection.
-func talosMachineLiveConfigHash(
+// talosMachineLiveConfigBytes reads the active machine config from COSI.
+func talosMachineLiveConfigBytes(
 	ctx context.Context,
 	endpoint, node string,
 	talosConfig *clientconfig.Config,
-	suppressK8sDrift bool,
-) (string, error) {
-	var cfgHash string
+) ([]byte, error) {
+	var yamlBytes []byte
 
 	if err := talosClientOp(ctx, endpoint, node, talosConfig, func(nodeCtx context.Context, c *client.Client) error {
 		cfg, err := safe.StateGet[*configresource.MachineConfig](
@@ -2012,30 +2096,41 @@ func talosMachineLiveConfigHash(
 			return err
 		}
 
-		yamlBytes, err := cfg.Provider().Bytes()
-		if err != nil {
-			return err
-		}
+		yamlBytes, err = cfg.Provider().Bytes()
 
-		// Both Read (COSI bytes) and ModifyPlan (provider-rendered bytes) go
-		// through computeConfigHash's yaml.Marshal normalization, so key
-		// ordering is consistent on both sides. The two byte sources are
-		// semantically identical as long as Talos does not inject extra default
-		// fields when serializing — which is the case for configs written by
-		// this provider.
-		hash, stripped := computeConfigHash(yamlBytes, suppressK8sDrift)
-		if !stripped {
-			tflog.Warn(nodeCtx, "computeConfigHash: failed to normalize config; hash covers raw config bytes")
-		}
-
-		cfgHash = hash
-
-		return nil
+		return err
 	}); err != nil {
+		return nil, err
+	}
+
+	return yamlBytes, nil
+}
+
+// talosMachineLiveConfigHash reads the active machine config from COSI and returns
+// the same normalized hash ModifyPlan / Update use for drift detection.
+func talosMachineLiveConfigHash(
+	ctx context.Context,
+	endpoint, node string,
+	talosConfig *clientconfig.Config,
+	suppressK8sDrift bool,
+) (string, error) {
+	yamlBytes, err := talosMachineLiveConfigBytes(ctx, endpoint, node, talosConfig)
+	if err != nil {
 		return "", err
 	}
 
-	return cfgHash, nil
+	// Both Read (COSI bytes) and ModifyPlan (provider-rendered bytes) go
+	// through computeConfigHash's yaml.Marshal normalization, so key
+	// ordering is consistent on both sides. The two byte sources are
+	// semantically identical as long as Talos does not inject extra default
+	// fields when serializing — which is the case for configs written by
+	// this provider.
+	hash, stripped := computeConfigHash(yamlBytes, suppressK8sDrift)
+	if !stripped {
+		tflog.Warn(ctx, "computeConfigHash: failed to normalize config; hash covers raw config bytes")
+	}
+
+	return hash, nil
 }
 
 // talosMachineConfigBaselineHash returns the hash Update should compare against.

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/siderolabs/talos/pkg/images"
 	"github.com/siderolabs/talos/pkg/machinery/client"
 	clientconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
 	"github.com/siderolabs/talos/pkg/machinery/gendata"
 	runtimeres "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"golang.org/x/mod/semver"
@@ -83,6 +85,9 @@ func TestAccTalosMachine_bootstrap(t *testing.T) {
 
 	rName := acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 
+	// the machine configuration active on the node before the show_config_diff step
+	var liveBefore []byte
+
 	resource.ParallelTest(t, resource.TestCase{
 		ExternalProviders: map[string]resource.ExternalProvider{
 			"libvirt": {
@@ -95,6 +100,7 @@ func TestAccTalosMachine_bootstrap(t *testing.T) {
 			{
 				Config: testAccTalosMachineConfig(rName, baseImage, gendata.VersionTag, gendata.VersionTag),
 				Check: resource.ComposeAggregateTestCheckFunc(
+					testAccTalosMachineSaveLiveConfig("talos_machine.this", &liveBefore),
 					resource.TestCheckResourceAttrSet("talos_machine.this", "id"),
 					resource.TestCheckResourceAttrSet("talos_machine.this", "node"),
 					resource.TestCheckResourceAttrSet("talos_machine.this", "image"),
@@ -110,8 +116,136 @@ func TestAccTalosMachine_bootstrap(t *testing.T) {
 				Config:   testAccTalosMachineConfig(rName, baseImage, gendata.VersionTag, gendata.VersionTag),
 				PlanOnly: true,
 			},
+			// show_config_diff with a config change: the plan builds the redacted diff against the
+			// config active on the real node, and it must neither fail nor leak any secret of the node
+			{
+				Config: testAccTalosMachineConfigShowConfigDiff(rName, baseImage, gendata.VersionTag, gendata.VersionTag),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("talos_machine.this", "show_config_diff", "true"),
+					testAccCheckTalosMachineRedactedConfigDiff(t, "talos_machine.this", &liveBefore),
+				),
+			},
 		},
 	})
+}
+
+// testAccTalosMachineConfigShowConfigDiff is testAccTalosMachineConfig with show_config_diff enabled
+// and a sysctl added to the machine configuration, which Talos applies without a reboot.
+func testAccTalosMachineConfigShowConfigDiff(rName, imageUrl, imageTag, isoVersion string) string {
+	cfg := testAccTalosMachineConfig(rName, imageUrl, imageTag, isoVersion)
+
+	cfg = strings.Replace(cfg, "  config_patches = [\n",
+		"  config_patches = [\n    yamlencode({ machine = { sysctls = { \"vm.max_map_count\" = \"262144\" } } }),\n", 1)
+	cfg = strings.Replace(cfg, "  drain_on_upgrade = false\n",
+		"  drain_on_upgrade = false\n  show_config_diff = true\n  config_diff_redact_paths = [\"machine.env\", \"machine.files.*.content\"]\n", 1)
+
+	return cfg
+}
+
+// testAccTalosMachineLiveConfig reads the machine configuration active on the node of the resource.
+func testAccTalosMachineLiveConfig(attrs map[string]string) ([]byte, error) {
+	talosConfig, err := talos.TalosClientTFConfigToClientConfig(
+		"test",
+		attrs["client_configuration.ca_certificate"],
+		attrs["client_configuration.client_certificate"],
+		attrs["client_configuration.client_key"],
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	live, err := talos.TalosMachineLiveConfigBytes(context.Background(), attrs["endpoint"], attrs["node"], talosConfig)
+	if err != nil {
+		return nil, fmt.Errorf("reading the active machine configuration: %w", err)
+	}
+
+	return live, nil
+}
+
+// testAccTalosMachineSaveLiveConfig saves the machine configuration active on the node.
+func testAccTalosMachineSaveLiveConfig(address string, dst *[]byte) resource.TestCheckFunc {
+	return func(s *terraform.State) (err error) {
+		*dst, err = testAccTalosMachineLiveConfig(s.RootModule().Resources[address].Primary.Attributes)
+
+		return err
+	}
+}
+
+// testAccCheckTalosMachineRedactedConfigDiff checks the redacted diff between the machine configuration which was
+// active on the node before the change (liveBefore) and the planned one, like the plan warning does: it must show
+// the change, be logged for the CI logs, and hold none of the secrets of the node.
+func testAccCheckTalosMachineRedactedConfigDiff(t *testing.T, address string, liveBefore *[]byte) resource.TestCheckFunc {
+	t.Helper()
+
+	return func(s *terraform.State) error {
+		attrs := s.RootModule().Resources[address].Primary.Attributes
+
+		live, err := testAccTalosMachineLiveConfig(attrs)
+		if err != nil {
+			return err
+		}
+
+		diff, _, err := talos.RedactedConfigDiff(*liveBefore, []byte(attrs["machine_configuration"]), []string{"machine.env", "machine.files.*.content"})
+		if err != nil {
+			return fmt.Errorf("rendering the redacted diff: %w", err)
+		}
+
+		if len(*liveBefore) == 0 {
+			return errors.New("the active machine configuration before the change was not saved")
+		}
+
+		t.Logf("redacted machine configuration diff (active before the change to planned):\n%s", diff)
+
+		// a value which is not redacted
+		if !strings.Contains(diff, "vm.max_map_count") {
+			return fmt.Errorf("the diff does not show the added sysctl:\n%s", diff)
+		}
+
+		redacted, err := talos.RedactConfig(live, nil, map[string]bool{})
+		if err != nil {
+			return fmt.Errorf("redacting the active machine configuration: %w", err)
+		}
+
+		if !strings.Contains(redacted, "REDACTED") {
+			return errors.New("the redacted active machine configuration has no redacted value")
+		}
+
+		provider, err := configloader.NewFromBytes(live)
+		if err != nil {
+			return err
+		}
+
+		secrets := map[string]string{
+			"machine token":   provider.Machine().Security().Token(),
+			"bootstrap token": provider.Cluster().Token().Secret(),
+		}
+
+		// only one of them is set, depending on the Talos version contract
+		for name, secret := range map[string]string{
+			"AES-CBC encryption secret":   provider.Cluster().AESCBCEncryptionSecret(),
+			"secretbox encryption secret": provider.Cluster().SecretboxEncryptionSecret(),
+		} {
+			if secret != "" {
+				secrets[name] = secret
+			}
+		}
+
+		if ca := provider.Machine().Security().IssuingCA(); ca != nil {
+			secrets["machine CA key"] = base64.StdEncoding.EncodeToString(ca.Key)
+		}
+
+		for name, secret := range secrets {
+			if secret == "" {
+				return fmt.Errorf("no %s found in the active machine configuration", name)
+			}
+
+			if strings.Contains(redacted, secret) || strings.Contains(diff, secret) {
+				return fmt.Errorf("the redacted configuration or diff leaks the %s", name)
+			}
+		}
+
+		return nil
+	}
 }
 
 // TestAccTalosMachine_bootstrapWithSchematic boots a vanilla ISO and leaves the
