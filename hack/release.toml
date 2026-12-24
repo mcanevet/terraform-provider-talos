@@ -6,22 +6,22 @@ github_repo = "siderolabs/terraform-provider-talos"
 ignore_deps = ["google.golang.org/grpc"]
 
 previous = "v0.12.0"
-pre_release = true
+pre_release = false
 
 [notes]
 
     [notes.updates]
         title = "Component Updates"
         description = """\
-Talos sdk: v1.15.0-beta.1
+Talos sdk: v1.15.0
 """
 
     [notes.talos_1_15]
         title = "Talos 1.15"
         description = """\
-This release is built on Talos v1.15.0-beta.1 and needs Go 1.27 to build.
+This release is built on Talos v1.15.0 and needs Go 1.27.5 to build.
 
-Talos 1.15 supports Kubernetes 1.33 to 1.38, and a 1.15 node rejects a config with an older Kubernetes version. When `kubernetes_version` is omitted in `talos_machine_configuration`, the default is now 1.38.0-beta.0.
+Talos 1.15 supports Kubernetes 1.33 to 1.38, and a 1.15 node rejects a config with an older Kubernetes version. When `kubernetes_version` is omitted in `talos_machine_configuration`, the default is now 1.38.0.
 
 Talos now only removes the cordons it set itself, and marks them with `talos.dev/client-cordoned`. A node that was already cordoned when `talos_machine` upgrades it, including one left cordoned by an earlier version of this provider, is drained and upgraded but stays cordoned: run `kubectl uncordon <node>`.
 
@@ -42,6 +42,10 @@ When `talos_cluster` runs `upgrade-k8s`, it now keeps the image repositories of 
 `drain_on_upgrade` copes better with a create that runs before the cluster is ready: a node that has not joined the cluster yet is not drained, a node that is not Ready is drained but not waited for before it is uncordoned, and a node whose machine config sets `skipNodeRegistration` is never drained. A failed drain now uncordons the node again, and a node that does not come back Ready after an upgrade stays cordoned, with an error that says how to uncordon it. See the resource guide.
 
 When only the image tag changes, `talos_machine` first checks the running version and no longer upgrades or reboots a node that already runs it. This matters when the state is stale, for example with write-only credentials after a `talosctl upgrade`.
+
+`talos_machine` has a new experimental `show_config_diff` attribute. When it is set and the machine configuration changed, `terraform plan` shows a warning with the diff between the configuration active on the node and the planned one, which is otherwise hidden with `machine_configuration_wo`. Only the secrets Talos knows of (tokens, CA keys, registry passwords, ...) are redacted: environment variables, files, extra arguments or inline manifests are shown as is.
+
+The first plan after upgrading from v0.12 shows an in-place update of each `talos_machine` for the new `drain_timeout` attribute. It does not change anything on the node.
 """
 
     [notes.options]
