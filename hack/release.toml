@@ -5,7 +5,7 @@ project_name = "terraform-provider-talos"
 github_repo = "siderolabs/terraform-provider-talos"
 ignore_deps = ["google.golang.org/grpc"]
 
-previous = "v0.12.0"
+previous = "0af0336cd583eeb19b9ed232715e44c6d5a30260"
 pre_release = true
 
 [notes]
