@@ -18,8 +18,7 @@ permissions:
   contents: write
 jobs:
   goreleaser:
-    runs-on:
-      group: generic
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
